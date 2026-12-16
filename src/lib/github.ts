@@ -1,5 +1,5 @@
 import { createAppAuth } from "@octokit/auth-app";
-import { Octokit } from "@octokit/rest";
+import { Octokit, type Octokit as OctokitClient } from "@octokit/rest";
 import { env } from "@/lib/env";
 
 export type PullRequestData = {
@@ -120,6 +120,172 @@ export async function fetchPullRequest(
   }
 }
 
+export async function getInstallationOctokit(
+  repoFullName: string,
+): Promise<OctokitClient> {
+  const appId = env.GITHUB_APP_ID;
+  const privateKey = env.GITHUB_PRIVATE_KEY;
+  if (!appId || !privateKey) {
+    throw new GitHubRequestError(
+      "GitHub App credentials are required to modify pull request branches.",
+    );
+  }
+
+  const [owner, repo, extra] = repoFullName.split("/");
+  if (!owner || !repo || extra) {
+    throw new GitHubRequestError("Repository name must use the owner/repository format.");
+  }
+
+  try {
+    const appOctokit = new Octokit({
+      authStrategy: createAppAuth,
+      auth: { appId, privateKey },
+    });
+    const { data: installation } =
+      await appOctokit.rest.apps.getRepoInstallation({ owner, repo });
+    return new Octokit({
+      authStrategy: createAppAuth,
+      auth: {
+        appId,
+        privateKey,
+        installationId: installation.id,
+      },
+    });
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : "Unknown GitHub API error.";
+    throw new GitHubRequestError(`Unable to authorize GitHub App installation: ${message}`);
+  }
+}
+
+export async function getPullRequestFixContext(
+  octokit: OctokitClient,
+  owner: string,
+  repo: string,
+  prNumber: number,
+): Promise<{
+  state: string;
+  headRepoFullName: string | null;
+  headBranch: string;
+  headSha: string;
+  baseBranch: string;
+  changedFilePaths: string[];
+}> {
+  try {
+    const [pullRequest, files] = await Promise.all([
+      octokit.rest.pulls.get({ owner, repo, pull_number: prNumber }),
+      octokit.paginate(octokit.rest.pulls.listFiles, {
+        owner,
+        repo,
+        pull_number: prNumber,
+        per_page: 100,
+      }),
+    ]);
+
+    return {
+      state: pullRequest.data.state,
+      headRepoFullName: pullRequest.data.head.repo?.full_name ?? null,
+      headBranch: pullRequest.data.head.ref,
+      headSha: pullRequest.data.head.sha,
+      baseBranch: pullRequest.data.base.ref,
+      changedFilePaths: files.map((file) => file.filename),
+    };
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : "Unknown GitHub API error.";
+    throw new GitHubRequestError(`Unable to verify pull request head: ${message}`);
+  }
+}
+
+export async function getBranchHeadSha(
+  octokit: OctokitClient,
+  owner: string,
+  repo: string,
+  branch: string,
+): Promise<string> {
+  try {
+    const { data } = await octokit.rest.repos.getBranch({
+      owner,
+      repo,
+      branch,
+    });
+    return data.commit.sha;
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : "Unknown GitHub API error.";
+    throw new GitHubRequestError(`Unable to verify branch head: ${message}`);
+  }
+}
+
+export async function getFileContentFromBranch(
+  octokit: OctokitClient,
+  owner: string,
+  repo: string,
+  filePath: string,
+  branch: string,
+): Promise<{ content: string; sha: string; size: number }> {
+  try {
+    const { data } = await octokit.rest.repos.getContent({
+      owner,
+      repo,
+      path: filePath,
+      ref: branch,
+    });
+    if (Array.isArray(data) || data.type !== "file" || data.encoding !== "base64") {
+      throw new GitHubRequestError(
+        `Auto-fix only supports regular text files: ${filePath}`,
+      );
+    }
+
+    return {
+      content: Buffer.from(data.content, "base64").toString("utf8"),
+      sha: data.sha,
+      size: data.size,
+    };
+  } catch (error) {
+    if (error instanceof GitHubRequestError) throw error;
+    const message =
+      error instanceof Error ? error.message : "Unknown GitHub API error.";
+    throw new GitHubRequestError(`Unable to fetch ${filePath} from the PR branch: ${message}`);
+  }
+}
+
+export async function commitFileToBranch(
+  octokit: OctokitClient,
+  input: {
+    owner: string;
+    repo: string;
+    filePath: string;
+    branch: string;
+    message: string;
+    content: string;
+    sha: string;
+  },
+): Promise<{ commitSha: string; commitUrl: string | null }> {
+  try {
+    const { data } = await octokit.rest.repos.createOrUpdateFileContents({
+      owner: input.owner,
+      repo: input.repo,
+      path: input.filePath,
+      branch: input.branch,
+      message: input.message,
+      content: Buffer.from(input.content, "utf8").toString("base64"),
+      sha: input.sha,
+    });
+    if (!data.commit.sha) {
+      throw new GitHubRequestError("GitHub did not return a commit SHA.");
+    }
+    return {
+      commitSha: data.commit.sha,
+      commitUrl: data.commit.html_url ?? null,
+    };
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : "Unknown GitHub API error.";
+    throw new GitHubRequestError(`Unable to commit ${input.filePath}: ${message}`);
+  }
+}
+
 export async function postPullRequestComment(
   repoFullName: string,
   prNumber: number,
@@ -141,20 +307,7 @@ export async function postPullRequestComment(
   }
 
   try {
-    const appOctokit = new Octokit({
-      authStrategy: createAppAuth,
-      auth: { appId, privateKey },
-    });
-    const { data: installation } =
-      await appOctokit.rest.apps.getRepoInstallation({ owner, repo });
-    const installationOctokit = new Octokit({
-      authStrategy: createAppAuth,
-      auth: {
-        appId,
-        privateKey,
-        installationId: installation.id,
-      },
-    });
+    const installationOctokit = await getInstallationOctokit(repoFullName);
 
     await installationOctokit.rest.issues.createComment({
       owner,

@@ -1,18 +1,35 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { NextResponse } from "next/server";
+import { after, NextResponse } from "next/server";
 import { connectToDatabase } from "@/lib/db";
 import { env } from "@/lib/env";
 import { fetchPullRequest } from "@/lib/github";
+import {
+  handleFixComment,
+  parseFixCommand,
+  processAutoFixJob,
+} from "@/lib/auto-fix";
 import { runPullRequestReview } from "@/lib/review-engine";
 import PullRequestReview from "@/models/PullRequestReview";
 import WebhookEvent from "@/models/WebhookEvent";
 
 export const runtime = "nodejs";
+export const maxDuration = 300;
 
 type GitHubPayload = {
   action?: unknown;
   installation?: { id?: unknown };
   repository?: { full_name?: unknown; name?: unknown; owner?: { login?: unknown } };
+  issue?: {
+    number?: unknown;
+    pull_request?: unknown;
+    user?: { login?: unknown };
+  };
+  comment?: {
+    body?: unknown;
+    author_association?: unknown;
+    user?: { login?: unknown };
+  };
+  sender?: { type?: unknown; login?: unknown };
   pull_request?: {
     number?: unknown;
     title?: unknown;
@@ -86,10 +103,14 @@ export async function POST(request: Request) {
 
   const action = stringValue(payload.action);
   const repoFullName = stringValue(payload.repository?.full_name);
-  const prNumber = positiveInteger(payload.pull_request?.number);
+  const prNumber =
+    positiveInteger(payload.pull_request?.number) ??
+    positiveInteger(payload.issue?.number);
   const supportedAction =
     eventName === "pull_request" &&
     ["opened", "synchronize", "reopened"].includes(action ?? "");
+  const isIssueCommentCreated =
+    eventName === "issue_comment" && action === "created";
 
   try {
     await connectToDatabase();
@@ -144,6 +165,89 @@ export async function POST(request: Request) {
         { error: "Unable to claim webhook delivery." },
         { status: 503 },
       );
+    }
+
+    if (isIssueCommentCreated) {
+      try {
+        const commentBody = stringValue(payload.comment?.body) ?? "";
+        const command = parseFixCommand(commentBody);
+        const isPullRequestComment = Boolean(payload.issue?.pull_request);
+        const senderType = stringValue(payload.sender?.type);
+        const senderLogin =
+          stringValue(payload.sender?.login) ??
+          stringValue(payload.comment?.user?.login);
+        const isBot =
+          senderType?.toLowerCase() === "bot" ||
+          Boolean(senderLogin?.toLowerCase().endsWith("[bot]"));
+        const association = stringValue(
+          payload.comment?.author_association,
+        )?.toUpperCase();
+        const isTrusted =
+          association === "OWNER" ||
+          association === "MEMBER" ||
+          association === "COLLABORATOR" ||
+          Boolean(
+            senderLogin &&
+              senderLogin.toLowerCase() ===
+                stringValue(payload.issue?.user?.login)?.toLowerCase(),
+          );
+
+        if (!isPullRequestComment || !command || isBot || !isTrusted) {
+          await WebhookEvent.updateOne(
+            { deliveryId },
+            { $set: { status: "processed", processedAt: new Date() } },
+          );
+          return NextResponse.json({ received: true, ignored: true });
+        }
+
+        if (!repoFullName || !prNumber || !senderLogin) {
+          await WebhookEvent.updateOne(
+            { deliveryId },
+            { $set: { status: "failed" } },
+          );
+          return NextResponse.json(
+            { error: "Pull request comment is missing repository or author details." },
+            { status: 400 },
+          );
+        }
+
+        const result = await handleFixComment({
+          repoFullName,
+          prNumber,
+          commentBody,
+          requestedBy: senderLogin,
+          deferProcessing: true,
+        });
+        if (result.queued && result.jobId) {
+          const jobId = result.jobId;
+          after(async () => {
+            try {
+              await processAutoFixJob(jobId);
+            } catch (error) {
+              console.error(`[auto-fix:${jobId}] Background job failed:`, error);
+            }
+          });
+        }
+        await WebhookEvent.updateOne(
+          { deliveryId },
+          { $set: { status: "processed", processedAt: new Date() } },
+        );
+        return NextResponse.json({
+          received: true,
+          fixCommand: !result.ignored,
+          jobId: result.jobId,
+        });
+      } catch (error) {
+        await WebhookEvent.updateOne(
+          { deliveryId },
+          { $set: { status: "failed" } },
+        );
+        console.error("[webhook] Failed to process PR comment command:", error);
+        return NextResponse.json(
+          { error: "Unable to process pull request comment." },
+          { status: 500 },
+        );
+      }
     }
 
     if (!supportedAction) {

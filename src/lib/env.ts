@@ -4,6 +4,7 @@ type AppEnvironment = {
   GITHUB_APP_ID: number | null;
   GITHUB_PRIVATE_KEY: string;
   GEMINI_API_KEY: string;
+  MERGEGUARD_FIX_TOKEN: string;
 };
 
 const readAppId = (value: string | undefined): number | null => {
@@ -23,6 +24,7 @@ const environment: AppEnvironment = {
     "\n",
   ),
   GEMINI_API_KEY: process.env.GEMINI_API_KEY?.trim() || "",
+  MERGEGUARD_FIX_TOKEN: process.env.MERGEGUARD_FIX_TOKEN?.trim() || "",
 };
 
 if (typeof window === "undefined") {
@@ -43,7 +45,15 @@ if (typeof window === "undefined") {
   }
   if (!environment.GEMINI_API_KEY) {
     console.warn(
-      "[MergeGuard] GEMINI_API_KEY is not set; AI review is unavailable until a later stage.",
+      "[MergeGuard] GEMINI_API_KEY is not set; AI review and patch generation are unavailable.",
+    );
+  }
+  if (
+    process.env.NODE_ENV === "production" &&
+    !environment.MERGEGUARD_FIX_TOKEN
+  ) {
+    console.warn(
+      "[MergeGuard] MERGEGUARD_FIX_TOKEN is not set; dashboard-triggered auto-fixes are disabled in production.",
     );
   }
   if (process.env.GITHUB_APP_ID && !environment.GITHUB_APP_ID) {
