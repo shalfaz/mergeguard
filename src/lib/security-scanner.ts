@@ -175,6 +175,10 @@ function sanitizeDiff(diff: string): string {
     .join("\n");
 }
 
+export function redactSensitiveText(text: string): string {
+  return sanitizeDiff(text);
+}
+
 export function scanPullRequestDiff(diff: string): SecurityScanResult {
   const findings: ReviewFinding[] = [];
   let filePath = "";

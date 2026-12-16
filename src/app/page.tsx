@@ -19,11 +19,25 @@ type Review = {
   findings?: ReviewFinding[];
   securityScore?: number | null;
   reviewedAt?: string | null;
+  autoFixJobs?: FixJob[];
+};
+
+type FixJob = {
+  _id: string;
+  targetFindingIds: string[];
+  requestedBy: string;
+  status: "queued" | "generating" | "committed" | "failed" | "skipped";
+  commitSha: string | null;
+  commitUrl: string | null;
+  errorMessage: string | null;
+  createdAt: string;
 };
 
 type ReviewResponse = {
   reviews: Review[];
   summary: Record<string, number>;
+  fixTriggerEnabled?: boolean;
+  fixTokenRequired?: boolean;
 };
 
 const statusStyles: Record<Review["status"], string> = {
@@ -40,6 +54,14 @@ const severityStyles: Record<ReviewFinding["severity"], string> = {
   low: "bg-slate-100 text-slate-700 ring-slate-200",
 };
 
+const fixStatusStyles: Record<FixJob["status"], string> = {
+  queued: "bg-slate-100 text-slate-700",
+  generating: "bg-blue-50 text-blue-700",
+  committed: "bg-emerald-50 text-emerald-700",
+  failed: "bg-rose-50 text-rose-700",
+  skipped: "bg-amber-50 text-amber-700",
+};
+
 export default function Dashboard() {
   const [data, setData] = useState<ReviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -48,6 +70,10 @@ export default function Dashboard() {
   const [notice, setNotice] = useState("");
   const [selectedReview, setSelectedReview] = useState<Review | null>(null);
   const [runningReviewId, setRunningReviewId] = useState<string | null>(null);
+  const [fixingKey, setFixingKey] = useState<string | null>(null);
+  const [fixTriggerEnabled, setFixTriggerEnabled] = useState(false);
+  const [fixTokenRequired, setFixTokenRequired] = useState(false);
+  const [fixToken, setFixToken] = useState("");
 
   const loadReviews = useCallback(async () => {
     setError("");
@@ -60,6 +86,8 @@ export default function Dashboard() {
         throw new Error("error" in result ? result.error : "Unable to load reviews.");
       }
       setData(result);
+      setFixTriggerEnabled(result.fixTriggerEnabled ?? false);
+      setFixTokenRequired(result.fixTokenRequired ?? false);
       setSelectedReview((selected) =>
         selected
           ? result.reviews.find((review) => review._id === selected._id) ?? null
@@ -75,6 +103,22 @@ export default function Dashboard() {
   useEffect(() => {
     void loadReviews();
   }, [loadReviews]);
+
+  const hasActiveAutoFix = Boolean(
+    data?.reviews.some((review) =>
+      review.autoFixJobs?.some(
+        (job) => job.status === "queued" || job.status === "generating",
+      ),
+    ),
+  );
+
+  useEffect(() => {
+    if (!hasActiveAutoFix) return;
+    const timer = window.setTimeout(() => {
+      void loadReviews();
+    }, 2000);
+    return () => window.clearTimeout(timer);
+  }, [hasActiveAutoFix, loadReviews, data]);
 
   async function simulateEvent() {
     setBusy(true);
@@ -113,6 +157,42 @@ export default function Dashboard() {
       setError(cause instanceof Error ? cause.message : "Review rerun failed.");
     } finally {
       setRunningReviewId(null);
+    }
+  }
+
+  async function generateAutoFix(
+    reviewId: string,
+    targetFindingIds?: string[],
+  ) {
+    const key = `${reviewId}:${targetFindingIds?.join(",") ?? "all"}`;
+    setFixingKey(key);
+    setError("");
+    setNotice("");
+    try {
+      const headers: Record<string, string> = {
+        "content-type": "application/json",
+      };
+      if (fixTokenRequired) {
+        headers.authorization = `Bearer ${fixToken}`;
+      }
+      const response = await fetch(`/api/reviews/${reviewId}/fix`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ targetFindingIds }),
+      });
+      const result = (await response.json()) as {
+        error?: string;
+        job?: FixJob;
+      };
+      if (!response.ok || !result.job) {
+        throw new Error(result.error ?? "Unable to generate the auto-fix.");
+      }
+      setNotice(`Auto-fix job ${result.job.status}.`);
+      await loadReviews();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Auto-fix request failed.");
+    } finally {
+      setFixingKey(null);
     }
   }
 
@@ -306,6 +386,22 @@ export default function Dashboard() {
                 </p>
               </div>
               <div className="flex items-center gap-2">
+                {fixTriggerEnabled && (
+                  <button
+                    className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-2.5 text-sm font-semibold text-accent hover:bg-blue-100 disabled:opacity-60"
+                    disabled={
+                      fixingKey !== null ||
+                      (fixTokenRequired && !fixToken) ||
+                      selectedReview.status !== "reviewed"
+                    }
+                    onClick={() => void generateAutoFix(selectedReview._id)}
+                    type="button"
+                  >
+                    {fixingKey === `${selectedReview._id}:all`
+                      ? "Generating fix..."
+                      : "Generate Auto-Fix"}
+                  </button>
+                )}
                 <button
                   className="rounded-lg bg-accent px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
                   disabled={runningReviewId !== null}
@@ -326,6 +422,24 @@ export default function Dashboard() {
                 </button>
               </div>
             </div>
+            {fixTokenRequired && fixTriggerEnabled && (
+              <div className="border-b border-slate-200 px-5 py-4 sm:px-6">
+                <label className="block max-w-md text-sm font-medium text-slate-700">
+                  Operator token
+                  <input
+                    autoComplete="off"
+                    className="mt-1.5 block w-full rounded-md border border-slate-300 px-3 py-2 font-normal shadow-sm outline-none focus:border-accent focus:ring-2 focus:ring-blue-100"
+                    onChange={(event) => setFixToken(event.target.value)}
+                    placeholder="Required for dashboard-triggered fixes"
+                    type="password"
+                    value={fixToken}
+                  />
+                </label>
+                <p className="mt-1 text-xs text-slate-500">
+                  Sent only in the authorization header; the token is not stored in the browser.
+                </p>
+              </div>
+            )}
             <div className="space-y-4 p-5 sm:p-6">
               {(selectedReview.findings ?? []).length === 0 && (
                 <p className="rounded-lg bg-slate-50 p-4 text-sm text-slate-600">
@@ -362,8 +476,94 @@ export default function Dashboard() {
                     <span className="font-semibold text-slate-700">Suggested fix: </span>
                     <span className="text-slate-600">{finding.suggestedFix}</span>
                   </p>
+                  {fixTriggerEnabled && (
+                    <button
+                      className="mt-4 rounded-md border border-blue-200 px-3 py-2 text-sm font-semibold text-accent hover:bg-blue-50 disabled:opacity-60"
+                      disabled={
+                        fixingKey !== null ||
+                        (fixTokenRequired && !fixToken) ||
+                        selectedReview.status !== "reviewed"
+                      }
+                      onClick={() =>
+                        void generateAutoFix(selectedReview._id, [finding.id])
+                      }
+                      type="button"
+                    >
+                      {fixingKey === `${selectedReview._id}:${finding.id}`
+                        ? "Generating fix..."
+                        : "Generate Auto-Fix"}
+                    </button>
+                  )}
                 </article>
               ))}
+            </div>
+          </section>
+        )}
+
+        {selectedReview && (
+          <section className="mt-6 rounded-xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+            <div className="flex flex-col justify-between gap-2 sm:flex-row sm:items-center">
+              <div>
+                <h2 className="font-semibold">Auto-fix activity</h2>
+                <p className="mt-1 text-sm text-slate-500">
+                  Fixes are limited to changed files on the PR head branch; protected branches are refused.
+                </p>
+              </div>
+              {!fixTriggerEnabled && (
+                <span className="text-xs text-slate-500">
+                  Configure MERGEGUARD_FIX_TOKEN for dashboard fixes in production; authorized PR comments are also supported.
+                </span>
+              )}
+            </div>
+            <div className="mt-4 space-y-3">
+              {(selectedReview.autoFixJobs ?? []).map((job) => (
+                <article
+                  className="rounded-lg border border-slate-200 p-4"
+                  key={job._id}
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className={`rounded-full px-2.5 py-1 text-xs font-semibold uppercase ${fixStatusStyles[job.status]}`}>
+                      {job.status}
+                    </span>
+                    <span className="text-sm text-slate-500">
+                      Requested by {job.requestedBy}
+                    </span>
+                    <span className="text-xs text-slate-400">
+                      {new Date(job.createdAt).toLocaleString()}
+                    </span>
+                  </div>
+                  {job.commitSha && (
+                    <p className="mt-2 text-sm">
+                      Commit:{" "}
+                      {job.commitUrl ? (
+                        <a
+                          className="font-mono text-accent hover:underline"
+                          href={job.commitUrl}
+                          rel="noreferrer"
+                          target="_blank"
+                        >
+                          {job.commitSha.slice(0, 12)}
+                        </a>
+                      ) : (
+                        <code>{job.commitSha.slice(0, 12)}</code>
+                      )}
+                    </p>
+                  )}
+                  {job.errorMessage && (
+                    <p className="mt-2 text-sm text-slate-600">{job.errorMessage}</p>
+                  )}
+                  <p className="mt-2 text-xs text-slate-400">
+                    Safety: {job.status === "committed"
+                      ? "head branch and changed-file checks passed"
+                      : "protected branches are never modified"}
+                  </p>
+                </article>
+              ))}
+              {(selectedReview.autoFixJobs ?? []).length === 0 && (
+                <p className="rounded-lg bg-slate-50 p-4 text-sm text-slate-500">
+                  No auto-fix jobs for this review yet.
+                </p>
+              )}
             </div>
           </section>
         )}
