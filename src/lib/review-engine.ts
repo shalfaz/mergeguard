@@ -2,7 +2,10 @@ import { createHash } from "node:crypto";
 import { Types } from "mongoose";
 import { reviewDiffWithGemini } from "@/lib/ai-reviewer";
 import { connectToDatabase } from "@/lib/db";
-import { postPullRequestComment } from "@/lib/github";
+import {
+  postCriticalFindingsStatus,
+  postPullRequestComment,
+} from "@/lib/github";
 import { scanPullRequestDiff } from "@/lib/security-scanner";
 import PullRequestReview from "@/models/PullRequestReview";
 import RepoConfig from "@/models/RepoConfig";
@@ -84,6 +87,7 @@ function formatReviewMarkdown(
   findings: ReviewFinding[],
   securityScore: number,
   mockMode: boolean,
+  blockOnCritical: boolean,
 ): string {
   const counts = {
     critical: 0,
@@ -105,6 +109,13 @@ function formatReviewMarkdown(
     `| ${counts.critical} | ${counts.high} | ${counts.medium} | ${counts.low} | ${findings.length} |`,
     "",
   ];
+
+  if (blockOnCritical) {
+    lines.push(
+      `**MergeGuard check: ${counts.critical > 0 ? "BLOCKED - critical findings detected" : "passed"}**`,
+      "",
+    );
+  }
 
   if (mockMode) {
     lines.push(
@@ -185,6 +196,7 @@ export async function runPullRequestReview(
       findings,
       securityScore,
       aiResult.mode === "mock",
+      config?.blockOnCritical ?? false,
     );
 
     await PullRequestReview.findByIdAndUpdate(review._id, {
@@ -196,6 +208,17 @@ export async function runPullRequestReview(
         status: "reviewed",
       },
     });
+
+    if (config?.blockOnCritical) {
+      const statusPublished = await postCriticalFindingsStatus(
+        review.repoFullName,
+        review.headSha,
+        findings.some((finding) => finding.severity === "critical"),
+      );
+      if (!statusPublished) {
+        throw new Error("Unable to publish the required critical-findings status.");
+      }
+    }
 
     if (config?.autoComment ?? true) {
       await postPullRequestComment(

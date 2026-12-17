@@ -325,3 +325,42 @@ export async function postPullRequestComment(
     return false;
   }
 }
+
+export async function postCriticalFindingsStatus(
+  repoFullName: string,
+  headSha: string,
+  hasCriticalFindings: boolean,
+): Promise<boolean> {
+  const [owner, repo, extra] = repoFullName.split("/");
+  if (!owner || !repo || extra) {
+    throw new GitHubRequestError("Repository name must use the owner/repository format.");
+  }
+  if (!env.GITHUB_APP_ID || !env.GITHUB_PRIVATE_KEY) {
+    console.info(
+      `[github] Skipping critical-findings status for ${repoFullName}; GitHub App credentials are not configured.`,
+    );
+    return false;
+  }
+
+  try {
+    const octokit = await getInstallationOctokit(repoFullName);
+    await octokit.rest.repos.createCommitStatus({
+      owner,
+      repo,
+      sha: headSha,
+      state: hasCriticalFindings ? "failure" : "success",
+      context: "MergeGuard / critical findings",
+      description: hasCriticalFindings
+        ? "Critical findings require changes before merging."
+        : "No critical findings detected.",
+    });
+    return true;
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : "Unknown GitHub API error.";
+    console.error(
+      `[github] Unable to publish critical-findings status for ${repoFullName}: ${message}`,
+    );
+    return false;
+  }
+}
