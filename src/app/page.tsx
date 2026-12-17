@@ -5,6 +5,11 @@ import type {
   PullRequestReviewStatus,
   ReviewFinding,
 } from "@/types/review";
+import AnalyticsPanel from "@/app/components/AnalyticsPanel";
+import BrandLogo from "@/app/components/BrandLogo";
+import RepoRulesManager from "@/app/components/RepoRulesManager";
+
+type DatabaseStatus = "checking" | "connected" | "unavailable";
 
 type Review = {
   _id: string;
@@ -40,6 +45,10 @@ type ReviewResponse = {
   fixTokenRequired?: boolean;
 };
 
+function isDatabaseError(message: string): boolean {
+  return /mongodb|database connection/i.test(message);
+}
+
 const statusStyles: Record<Review["status"], string> = {
   pending: "bg-amber-50 text-amber-700 ring-amber-200",
   reviewing: "bg-blue-50 text-blue-700 ring-blue-200",
@@ -65,8 +74,11 @@ const fixStatusStyles: Record<FixJob["status"], string> = {
 export default function Dashboard() {
   const [data, setData] = useState<ReviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [databaseStatus, setDatabaseStatus] =
+    useState<DatabaseStatus>("checking");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [loadError, setLoadError] = useState("");
   const [notice, setNotice] = useState("");
   const [selectedReview, setSelectedReview] = useState<Review | null>(null);
   const [runningReviewId, setRunningReviewId] = useState<string | null>(null);
@@ -75,8 +87,27 @@ export default function Dashboard() {
   const [fixTokenRequired, setFixTokenRequired] = useState(false);
   const [fixToken, setFixToken] = useState("");
 
+  const checkDatabase = useCallback(async () => {
+    setDatabaseStatus("checking");
+    try {
+      const response = await fetch("/api/health", { cache: "no-store" });
+      const result = (await response.json()) as {
+        services?: { database?: string };
+      };
+      setDatabaseStatus(
+        response.ok && result.services?.database === "connected"
+          ? "connected"
+          : "unavailable",
+      );
+    } catch {
+      setDatabaseStatus("unavailable");
+    }
+  }, []);
+
   const loadReviews = useCallback(async () => {
     setError("");
+    setLoadError("");
+    void checkDatabase();
     try {
       const response = await fetch("/api/reviews", { cache: "no-store" });
       const result = (await response.json()) as
@@ -86,6 +117,7 @@ export default function Dashboard() {
         throw new Error("error" in result ? result.error : "Unable to load reviews.");
       }
       setData(result);
+      setDatabaseStatus("connected");
       setFixTriggerEnabled(result.fixTriggerEnabled ?? false);
       setFixTokenRequired(result.fixTokenRequired ?? false);
       setSelectedReview((selected) =>
@@ -94,11 +126,14 @@ export default function Dashboard() {
           : null,
       );
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Unable to load reviews.");
+      const message =
+        cause instanceof Error ? cause.message : "Unable to load reviews.";
+      setLoadError(message);
+      if (isDatabaseError(message)) setDatabaseStatus("unavailable");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [checkDatabase]);
 
   useEffect(() => {
     void loadReviews();
@@ -133,7 +168,14 @@ export default function Dashboard() {
       setNotice("Sample pull request added to the review queue.");
       await loadReviews();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Simulation failed.");
+      const message =
+        cause instanceof Error ? cause.message : "Simulation failed.";
+      if (isDatabaseError(message)) {
+        setDatabaseStatus("unavailable");
+        setError("");
+      } else {
+        setError(message);
+      }
     } finally {
       setBusy(false);
     }
@@ -154,7 +196,14 @@ export default function Dashboard() {
       setNotice("Review completed and the findings were refreshed.");
       await loadReviews();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Review rerun failed.");
+      const message =
+        cause instanceof Error ? cause.message : "Review rerun failed.";
+      if (isDatabaseError(message)) {
+        setDatabaseStatus("unavailable");
+        setError("");
+      } else {
+        setError(message);
+      }
     } finally {
       setRunningReviewId(null);
     }
@@ -190,7 +239,14 @@ export default function Dashboard() {
       setNotice(`Auto-fix job ${result.job.status}.`);
       await loadReviews();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Auto-fix request failed.");
+      const message =
+        cause instanceof Error ? cause.message : "Auto-fix request failed.";
+      if (isDatabaseError(message)) {
+        setDatabaseStatus("unavailable");
+        setError("");
+      } else {
+        setError(message);
+      }
     } finally {
       setFixingKey(null);
     }
@@ -199,34 +255,35 @@ export default function Dashboard() {
   const summary = data?.summary ?? {};
 
   return (
-    <main className="min-h-screen bg-slate-50 text-ink">
-      <header className="border-b border-slate-200 bg-white">
-        <div className="mx-auto flex max-w-7xl items-center justify-between px-6 py-5 lg:px-8">
-          <a className="flex items-center gap-3" href="/" aria-label="MergeGuard home">
-            <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-accent text-lg font-bold text-white shadow-sm">
-              M
-            </span>
-            <span className="text-xl font-bold tracking-tight">MergeGuard</span>
-            <span className="rounded-full bg-blue-50 px-2.5 py-1 text-xs font-semibold text-accent ring-1 ring-blue-100">
-              BETA
+    <main className="min-h-screen bg-[#f6f8fa] text-[#1f2328]">
+      <header className="sticky top-0 z-30 border-b border-slate-200/90 bg-white/95 backdrop-blur">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-3 sm:px-6 lg:px-8">
+          <a className="flex min-w-0 items-center gap-3" href="/" aria-label="MergeGuard home">
+            <BrandLogo />
+            <span className="text-lg font-semibold leading-tight tracking-tight text-slate-950 sm:text-xl">
+              MergeGuard
             </span>
           </a>
-          <div className="hidden items-center gap-2 text-sm text-slate-500 sm:flex">
-            <span className="h-2 w-2 rounded-full bg-emerald-500" />
-            PR security overview
-          </div>
+          <nav aria-label="Dashboard sections" className="ml-auto flex w-full flex-nowrap items-center justify-end gap-1 whitespace-nowrap text-xs sm:w-auto sm:gap-2 sm:text-sm">
+            <span className="mr-1 inline-flex shrink-0 items-center gap-1.5 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] font-medium text-slate-600">
+              <span className={`h-1.5 w-1.5 rounded-full ${databaseStatus === "connected" ? "bg-emerald-500" : databaseStatus === "unavailable" ? "bg-amber-500" : "animate-pulse bg-slate-400"}`} />
+              {databaseStatus === "connected" ? "Live data" : databaseStatus === "unavailable" ? "Offline" : "Connecting"}
+            </span>
+            <a className="shrink-0 rounded-md px-2.5 py-2 font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-950" href="#reviews">Reviews</a>
+            <a className="shrink-0 rounded-md px-2.5 py-2 font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-950" href="#analytics">Analytics</a>
+            <a className="shrink-0 rounded-md px-2.5 py-2 font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-950" href="#repositories">Rules</a>
+          </nav>
         </div>
       </header>
-
-      <div className="mx-auto max-w-7xl px-6 py-10 lg:px-8">
-        <section className="flex flex-col justify-between gap-6 sm:flex-row sm:items-end">
+      <div className="mx-auto max-w-7xl px-4 py-7 sm:px-6 sm:py-9 lg:px-8">
+        <section className="flex flex-col justify-between gap-6 sm:flex-row sm:items-end" id="overview">
           <div>
-            <p className="text-sm font-semibold text-accent">WORKSPACE OVERVIEW</p>
-            <h1 className="mt-2 text-3xl font-bold tracking-tight sm:text-4xl">
+            <p className="text-xs font-bold uppercase tracking-[0.16em] text-blue-700">MergeGuard / Workspace</p>
+            <h1 className="mt-2 text-3xl font-semibold tracking-tight text-slate-950 sm:text-4xl">
               Pull request reviews
             </h1>
-            <p className="mt-2 max-w-2xl text-slate-500">
-              Security and bug review activity across your connected repositories.
+            <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-600 sm:text-base">
+              Security, code quality, and review activity across your connected repositories.
             </p>
           </div>
           <button
@@ -240,39 +297,70 @@ export default function Dashboard() {
           </button>
         </section>
 
-        <section aria-label="Review metrics" className="mt-8 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        {databaseStatus === "unavailable" && (
+          <aside
+            aria-live="polite"
+            className="mt-6 flex flex-col gap-3 rounded-xl border border-amber-200 bg-amber-50/80 px-4 py-3 text-sm text-amber-950 sm:flex-row sm:items-center sm:justify-between sm:px-5"
+            role="status"
+          >
+            <div>
+              <p className="font-semibold">MongoDB is unavailable</p>
+              <p className="mt-1 leading-5 text-amber-900">
+                For local development, start MongoDB with{" "}
+                <code className="rounded bg-white/80 px-1.5 py-0.5 font-mono text-xs">Start-Service MongoDB</code>
+                {" "}or run <code className="rounded bg-white/80 px-1.5 py-0.5 font-mono text-xs">mongod</code>, then check
+                the connection. Once connected, use Simulate PR event to add sample activity.
+              </p>
+            </div>
+            <button
+              className="shrink-0 rounded-lg border border-amber-300 bg-white px-3 py-2 text-sm font-semibold text-amber-900 hover:bg-amber-100"
+              onClick={() => void loadReviews()}
+              type="button"
+            >
+              Check connection
+            </button>
+          </aside>
+        )}
+        {databaseStatus === "checking" && (
+          <p aria-live="polite" className="mt-5 text-xs font-medium text-slate-500" role="status">
+            Checking MongoDB connection...
+          </p>
+        )}
+
+        {(error || notice) && databaseStatus !== "unavailable" && (
+          <div
+            aria-live="polite"
+            className={`mt-5 rounded-lg border px-4 py-3 text-sm ${error ? "border-rose-200 bg-rose-50 text-rose-800" : "border-emerald-200 bg-emerald-50 text-emerald-800"}`}
+            role={error ? "alert" : "status"}
+          >
+            {error || notice}
+          </div>
+        )}
+
+        <section aria-label="Review metrics" className="mt-6 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
           {[
-            { label: "Total pull requests", value: summary.total ?? 0, tone: "text-ink" },
-            { label: "Pending review", value: summary.pending ?? 0, tone: "text-amber-600" },
-            { label: "Reviewed", value: summary.reviewed ?? 0, tone: "text-emerald-600" },
-            { label: "Failed", value: summary.failed ?? 0, tone: "text-rose-600" },
+            { label: "Total pull requests", value: summary.total ?? "—", tone: "text-slate-950" },
+            { label: "Pending review", value: summary.pending ?? "—", tone: "text-amber-700" },
+            { label: "Reviewed", value: summary.reviewed ?? "—", tone: "text-emerald-700" },
+            { label: "Failed", value: summary.failed ?? "—", tone: "text-rose-700" },
           ].map((metric) => (
-            <article key={metric.label} className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
-              <p className="text-sm font-medium text-slate-500">{metric.label}</p>
-              <p className={`mt-3 text-3xl font-bold tracking-tight ${metric.tone}`}>
-                {loading ? "—" : metric.value}
+            <article key={metric.label} className="surface-card p-4 sm:p-5">
+              <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">{metric.label}</p>
+              <p className={`mt-3 text-3xl font-semibold tracking-tight tabular-nums ${metric.tone}`}>
+                {loading ? "..." : metric.value}
               </p>
             </article>
           ))}
         </section>
 
-        {(error || notice) && (
-          <div
-            aria-live="polite"
-            className={`mt-6 rounded-lg px-4 py-3 text-sm ${error ? "bg-rose-50 text-rose-700 ring-1 ring-rose-200" : "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200"}`}
-            role={error ? "alert" : "status"}
-          >
-            {error || notice}
-            {error.toLowerCase().includes("mongodb") && (
-              <span className="ml-1">Start MongoDB, then refresh.</span>
-            )}
-          </div>
-        )}
+        <AnalyticsPanel databaseStatus={databaseStatus} />
+        <RepoRulesManager databaseStatus={databaseStatus} />
 
-        <section className="mt-8 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
-          <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4 sm:px-6">
+        <section className="surface-card mt-8 overflow-hidden" id="reviews">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 py-4 sm:px-6">
             <div>
-              <h2 className="font-semibold">Recent pull requests</h2>
+              <p className="text-xs font-bold uppercase tracking-[0.14em] text-blue-700">Reviews</p>
+              <h2 className="mt-1 text-lg font-semibold tracking-tight text-slate-950">Recent pull requests</h2>
               <p className="mt-1 text-sm text-slate-500">Latest activity from your repositories</p>
             </div>
             <button
@@ -281,13 +369,18 @@ export default function Dashboard() {
               onClick={() => void loadReviews()}
               type="button"
             >
-              Refresh
+              Refresh reviews
             </button>
           </div>
 
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[700px] text-left text-sm">
-              <thead className="bg-slate-50 text-xs uppercase tracking-wide text-slate-500">
+            {loadError && databaseStatus === "connected" && (
+              <p className="border-b border-rose-100 bg-rose-50/70 px-4 py-3 text-sm text-rose-800" role="alert">
+                {loadError}
+              </p>
+            )}
+            <table className="w-full min-w-[760px] text-left text-sm">
+              <thead className="bg-slate-50/80 text-[11px] uppercase tracking-[0.12em] text-slate-500">
                 <tr>
                   <th className="px-6 py-3 font-semibold">Pull request</th>
                   <th className="px-6 py-3 font-semibold">Author</th>
@@ -301,10 +394,10 @@ export default function Dashboard() {
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {data?.reviews.map((review) => (
-                  <tr className="hover:bg-slate-50/70" key={review._id}>
+                  <tr className="transition-colors hover:bg-blue-50/40" key={review._id}>
                     <td className="px-6 py-4">
                       <a
-                        className="font-semibold text-ink hover:text-accent"
+                        className="font-semibold text-slate-900 hover:text-blue-700"
                         href={review.prUrl}
                         rel="noreferrer"
                         target="_blank"
@@ -314,21 +407,23 @@ export default function Dashboard() {
                       <p className="mt-1 max-w-md truncate text-slate-500">{review.prTitle}</p>
                     </td>
                     <td className="px-6 py-4 text-slate-600">{review.author}</td>
-                    <td className="px-6 py-4 text-slate-600">{review.filesChangedCount}</td>
-                    <td className="px-6 py-4 font-semibold text-ink">
+                    <td className="px-6 py-4 tabular-nums text-slate-600">{review.filesChangedCount}</td>
+                    <td className="px-6 py-4 font-semibold tabular-nums text-slate-900">
                       {typeof review.securityScore === "number"
                         ? `${review.securityScore}/100`
                         : "—"}
                     </td>
                     <td className="px-6 py-4 text-slate-600">
-                      {review.findings?.length ?? 0}
+                      <span className="inline-flex min-w-7 justify-center rounded-full bg-slate-100 px-2 py-0.5 text-xs font-semibold tabular-nums text-slate-700">
+                        {review.findings?.length ?? 0}
+                      </span>
                     </td>
                     <td className="px-6 py-4">
-                      <span className={`rounded-full px-2.5 py-1 text-xs font-semibold capitalize ring-1 ring-inset ${statusStyles[review.status]}`}>
+                      <span className={`inline-flex rounded-full px-2.5 py-1 text-[11px] font-bold uppercase tracking-wide ring-1 ring-inset ${statusStyles[review.status]}`}>
                         {review.status}
                       </span>
                     </td>
-                    <td className="whitespace-nowrap px-6 py-4 text-slate-500">
+                    <td className="whitespace-nowrap px-6 py-4 tabular-nums text-slate-500">
                       {new Date(review.updatedAt).toLocaleString()}
                     </td>
                     <td className="px-6 py-4">
@@ -342,12 +437,20 @@ export default function Dashboard() {
                     </td>
                   </tr>
                 ))}
-                {!loading && data?.reviews.length === 0 && (
+                {!loading && databaseStatus === "unavailable" && (
                   <tr>
                     <td className="px-6 py-14 text-center" colSpan={8}>
-                      <p className="font-medium text-slate-700">No pull requests yet</p>
-                      <p className="mt-1 text-slate-500">
-                        Simulate an event to see a sample review appear here.
+                      <p className="font-medium text-slate-700">Review data is temporarily unavailable</p>
+                      <p className="mt-1 text-sm text-slate-500">Reconnect MongoDB to load persisted pull request reviews.</p>
+                    </td>
+                  </tr>
+                )}
+                {!loading && databaseStatus === "connected" && data?.reviews.length === 0 && (
+                  <tr>
+                    <td className="px-6 py-14 text-center" colSpan={8}>
+                      <p className="font-medium text-slate-800">No pull requests yet</p>
+                      <p className="mt-1 text-sm text-slate-500">
+                        Simulate a PR event to add sample activity to MongoDB.
                       </p>
                     </td>
                   </tr>
