@@ -21,6 +21,6 @@ MergeGuard is a webhook-driven developer console and GitHub App backend that aut
 
 1. Clone the repository and install dependencies:
    ```bash
-   git clone [https://github.com/shalfaz/mergeguard.git](https://github.com/shalfaz/mergeguard.git)
+   git clone https://github.com/shalfaz/mergeguard.git
    cd mergeguard
    npm install
